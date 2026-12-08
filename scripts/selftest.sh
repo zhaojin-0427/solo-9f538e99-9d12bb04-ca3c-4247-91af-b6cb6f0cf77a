@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Full local self-test: unit tests + boot the WSGI app + HTTP e2e workflow.
+# Full local self-test: unit tests + boot the WSGI app + HTTP e2e workflow
+# + slow-background-precheck submit/switch/reject/restart scenario.
 # Usage: bash scripts/selftest.sh [BASE_PORT]
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -11,10 +12,10 @@ fi
 PORT="${1:-8000}"
 BASE="http://127.0.0.1:${PORT}"
 
-echo "== [1/3] unit tests (${PY}) =="
+echo "== [1/4] unit tests (${PY}) =="
 "$PY" -m unittest discover -s tests
 
-echo "== [2/3] boot gunicorn on ${BASE} =="
+echo "== [2/4] boot gunicorn on ${BASE} =="
 "$PY" -m gunicorn --bind "127.0.0.1:${PORT}" --workers 1 --threads 8 \
   --timeout 60 app.wsgi:app &
 SRV_PID=$!
@@ -27,5 +28,8 @@ done
 curl -fsS "${BASE}/api/health" || { echo "server did not become healthy"; exit 1; }
 echo
 
-echo "== [3/3] HTTP end-to-end workflow =="
+echo "== [3/4] HTTP end-to-end workflow =="
 "$PY" scripts/e2e_check.py "${BASE}"
+
+echo "== [4/4] slow precheck: submit / switch draft / reject / restart / fault =="
+"$PY" scripts/slow_precheck_check.py --keep

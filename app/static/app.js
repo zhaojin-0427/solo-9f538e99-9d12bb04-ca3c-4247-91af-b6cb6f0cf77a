@@ -11,10 +11,19 @@ sessionStorage.setItem("icu_tab_id", TAB_ID);
 
 const KIND_LABEL = { missing: "缺参", extra: "多参", mixed: "缺参+多参" };
 const STATUS_LABEL = { pending: "待入账", accepted: "已入账", rejected: "已退回" };
+const PC_LABEL = {
+  running: "预检中",
+  done_ok: "预检通过",
+  done_bad: "预检有差异",
+  failed: "预检失败",
+  cancelled: "预检已取消",
+};
 const LEDGER_LABEL = {
   seed: "载入演示数据",
   current_saved: "保存现用稿",
-  revision_submitted: "提交俄文修订",
+  revision_submitted: "提交俄文修订（已发修订号）",
+  revision_precheck_done: "后台预检完成并填回卡片",
+  revision_precheck_failed: "后台预检失败",
   revision_accepted: "修订入账",
   accepted_into_current: "俄文稿写入现用稿",
   revision_rejected: "修订退回",
@@ -28,6 +37,20 @@ let groupFilter = "all";
 let lastCurrentUpdatedAt = null;
 let revSignature = "";
 let pollInFlight = false;
+
+function revisionSignature(revisions) {
+  return JSON.stringify((revisions || []).map((r) => {
+    const pc = r.precheck || {};
+    const stale = r.precheck_stale || {};
+    return [
+      r.id, r.seq || 0, r.status, r.decided_at,
+      (r.reason || "").length, (r.examples || []).length,
+      pc.status || "", pc.finished_at || "", (pc.error || "").length,
+      pc.result ? 1 : 0,
+      stale.stale ? (stale.reasons || []).join("|") : "",
+    ];
+  }));
+}
 
 function esc(value) {
   return String(value == null ? "" : value)
@@ -118,14 +141,29 @@ function renderParseStatus(report) {
   if (!p) return;
   for (const col of ["zh", "ru"]) {
     const el = $(`${col}-parse`);
-    if (p[col].ok) {
+    if (!el) continue;
+    // Accept both the analyze report shape ({ok, errors}) and the raw
+    // parse_errors maps/lists returned by PUT /api/current and POST revisions.
+    const node = p[col];
+    let ok = false;
+    let errors = [];
+    if (Array.isArray(node)) {
+      errors = node;
+      ok = node.length === 0;
+    } else if (node && typeof node === "object") {
+      ok = !!node.ok;
+      errors = Array.isArray(node.errors) ? node.errors : [];
+    } else {
+      continue;
+    }
+    if (ok) {
       el.textContent = "✓ ICU 语法正常";
       el.className = "parse-status ok";
     } else {
-      const msg = (p[col].errors[0] && p[col].errors[0].message) || "解析失败";
+      const msg = (errors[0] && errors[0].message) || "解析失败";
       el.textContent = "✗ " + msg;
       el.className = "parse-status err";
-      el.title = JSON.stringify(p[col].errors, null, 2);
+      el.title = JSON.stringify(errors, null, 2);
     }
   }
 }
@@ -294,16 +332,94 @@ async function runGlobalTrial() {
 }
 
 /* ------------------------------------------------------------- revisions */
-function gateBoxHtml(rev) {
-  const g = rev.gate;
+/* ------------------------------------------------------------- precheck box */
+function gateResultHtml(g) {
   if (!g) return "";
   if (g.accepted) {
     const fixed = (g.fixed_groups || []).map((x) =>
-      `<li>${esc(x.state_label)} · 代表 n=${x.example_n}：修复 ${esc(x.kind)} 组差异（${(x.missing || []).concat(x.extra || []).map((p) => "{" + p + "}").join("、") || "参数对齐"}）</li>`).join("");
-    return `<div class="gate-box ok"><b>提交时预检通过</b>：可完整修复 ${g.fixed_groups.length} 组原错误分支，且未改动任何合格分支。<ul>${fixed}</ul></div>`;
+      `<li>${esc(x.state_label)} · 代表 n=${x.example_n}：可完整修复 ${esc(x.kind)} 组差异（${(x.missing || []).concat(x.extra || []).map((p) => "{" + p + "}").join("、") || "参数对齐"}）</li>`).join("");
+    return `<div class="gate-box ok"><b>预检结论：可入账</b>
+      <div class="pc-conclusion">该修订可完整修复 ${g.fixed_groups ? g.fixed_groups.length : 0} 组送审快照中的原错误分支，且未改动快照里任何合格分支。正式入账时服务端会按<b>当时的最新现用稿</b>再校验一次。</div>
+      <ul>${fixed}</ul></div>`;
   }
   const reasons = (g.reasons || []).map((r) => `<li>${esc(r)}</li>`).join("");
-  return `<div class="gate-box bad"><b>提交时预检不通过</b>（入账时会再次按最新现用稿校验）：<ul>${reasons}</ul></div>`;
+  const extraExamples = examplesHtml(g.examples || []);
+  return `<div class="gate-box bad"><b>预检结论：可能被退回</b>
+    <div class="pc-conclusion">以下结果按送审时快照模拟入账闸门；正式入账仍会按当时最新现用稿重新核对。</div>
+    <ul>${reasons}</ul>
+    ${(g.examples || []).length ? `<details class="pc-examples"><summary>查看预检附例（${g.examples.length} 条）</summary>${extraExamples}</details>` : ""}
+  </div>`;
+}
+
+function precheckBadgeHtml(rev) {
+  const pc = rev.precheck || {};
+  if (pc.status === "running") {
+    return `<span class="pc-badge pc-running"><span class="pc-spinner" aria-hidden="true"></span>${PC_LABEL.running}</span>`;
+  }
+  if (pc.status === "failed") {
+    return `<span class="pc-badge pc-failed" title="${esc(pc.error || "预检出错")}">${PC_LABEL.failed}</span>`;
+  }
+  if (pc.status === "cancelled") {
+    return `<span class="pc-badge pc-cancelled">${PC_LABEL.cancelled}</span>`;
+  }
+  if (pc.status === "done") {
+    const ok = !!(pc.result && pc.result.accepted);
+    return `<span class="pc-badge ${ok ? "pc-ok" : "pc-bad"}">${ok ? PC_LABEL.done_ok : PC_LABEL.done_bad}</span>`;
+  }
+  return "";
+}
+
+function staleNoteHtml(rev) {
+  const stale = rev.precheck_stale || {};
+  if (!stale.stale) return "";
+  const labels = (stale.labels || []).map((x) => `<span class="stale-tag">${esc(x)}</span>`).join("");
+  return `<div class="stale-note" role="note">⚠ 送审后现用稿 / 设置已变更：${labels}
+    <div>本卡预检结论使用的是<b>送审时的旧稿 / 旧设置</b>快照，仅供参考；正式入账仍按当时的最新现用稿核对。</div></div>`;
+}
+
+function snapshotMetaHtml(rev) {
+  const snap = rev.precheck_snapshot || {};
+  if (!snap || !snap.captured_at) return "";
+  const mapping = snap.state ? "自定义状态映射" : "自动识别状态键";
+  const legacy = snap.legacy ? "（历史快照）" : "";
+  return `<div class="pc-meta">预检依据送审快照${legacy}：人数上限 ${Number(snap.max_count || 0).toLocaleString("zh-CN")} · ${mapping} · 快照时间 ${esc(fmtTime(snap.captured_at))}</div>`;
+}
+
+function precheckBoxHtml(rev) {
+  const pc = rev.precheck || {};
+  if (pc.status === "running") {
+    return `
+    <div class="precheck-box running" aria-live="polite">
+      <div class="pc-running-line"><span class="pc-spinner" aria-hidden="true"></span><b>后台预检进行中…</b></div>
+      <div class="pc-sub">正在按送审时保存的中俄现用稿、状态键映射与人数上限执行原有比对 / 入账预检，完成后自动填回本卡；<b>无需等待</b>，校对现在就可以退回或处理其他修订。</div>
+      ${snapshotMetaHtml(rev)}
+    </div>`;
+  }
+  if (pc.status === "failed") {
+    return `
+    <div class="precheck-box failed" role="alert">
+      <b>✗ 后台预检失败</b>
+      <div class="pc-sub">${esc(pc.error || "未知错误")}</div>
+      <div class="pc-sub">预检失败不影响本卡处理：仍可点「入账」（服务端按最新现用稿重新校验）或「退回并填写原因」。</div>
+      ${snapshotMetaHtml(rev)}
+    </div>`;
+  }
+  if (pc.status === "cancelled") {
+    return `
+    <div class="precheck-box cancelled">
+      <b>预检已终止</b>：本卡已${rev.status === "accepted" ? "入账" : "退回"}，完成前在途的后台预检结果已按规则舍弃，不会填回本卡。
+      ${snapshotMetaHtml(rev)}
+    </div>`;
+  }
+  if (pc.status === "done") {
+    return `<div class="precheck-done">
+      ${snapshotMetaHtml(rev)}
+      ${staleNoteHtml(rev)}
+      ${gateResultHtml(pc.result)}
+      ${pc.finished_at ? `<div class="pc-finished">预检完成于 ${esc(fmtTime(pc.finished_at))}${(pc.attempt > 1 || pc.recovered) ? `（服务重启后恢复执行，第 ${pc.attempt || 2} 次）` : ""}</div>` : ""}
+    </div>`;
+  }
+  return "";
 }
 
 function examplesHtml(examples) {
@@ -361,7 +477,9 @@ function revisionCardHtml(rev) {
   return `
   <article class="rev-card status-${status}" data-rev-id="${esc(rev.id)}">
     <div class="rev-head">
-      <span class="rev-id">${esc(rev.id)}</span>
+      <span class="rev-no-label">修订号</span>
+      <span class="rev-id" title="提交通过语法检查并保存后立即分配；服务重启后保持不变">${esc(rev.id)}</span>
+      ${precheckBadgeHtml(rev)}
       <span class="status-badge">${esc(STATUS_LABEL[status] || status)}</span>
       <span class="rev-who">${esc(rev.author || "匿名译员")}</span>
       <span class="rev-tab" title="提交时的浏览器标签页标识">标签页 ${esc((rev.tab_id || "?").slice(-8))}</span>
@@ -372,7 +490,7 @@ function revisionCardHtml(rev) {
       <summary>查看俄文修订全文（${(rev.ru || "").length} 字）</summary>
       <pre class="rev-text">${esc(rev.ru || "")}</pre>
     </details>
-    ${gateBoxHtml(rev)}
+    ${precheckBoxHtml(rev)}
     ${decidedBlock}
     ${actions}
   </article>`;
@@ -381,11 +499,38 @@ function revisionCardHtml(rev) {
 function renderRevisions(revisions) {
   const list = $("rev-list");
   if (!revisions.length) {
-    list.innerHTML = `<div class="empty-rev">还没有修订提交。译员可在上方粘贴修订后的俄文文案并提交；打开多个标签页即可模拟不同译员同时提交，列表会自动同步。</div>`;
+    list.innerHTML = `<div class="empty-rev">还没有修订提交。译员可在上方粘贴修订后的俄文文案并提交：语法检查通过、保存后立即获得修订号，后台预检结果会自动填到卡片上；打开多个标签页即可模拟不同译员同时提交，各标签页修订箱自动同步预检状态。</div>`;
     return;
   }
-  const sorted = [...revisions].sort((a, b) => (a.created_at < b.created_at ? 1 : -1));
+  // Preserve an open reject form (and what the proofreader typed) across the
+  // re-render triggered when the background pre-check lands.
+  const openForms = new Map();
+  list.querySelectorAll(".rev-card").forEach((card) => {
+    const form = card.querySelector(".reject-form");
+    if (form && !form.hidden) {
+      const ta = form.querySelector("[data-reject-reason]");
+      openForms.set(card.dataset.revId, ta ? ta.value : "");
+    }
+  });
+  const sorted = [...revisions].sort((a, b) => {
+    const sa = Number(a.seq) || 0;
+    const sb = Number(b.seq) || 0;
+    if (sa !== sb) return sb - sa;
+    return (a.created_at < b.created_at ? 1 : -1);
+  });
   list.innerHTML = sorted.map(revisionCardHtml).join("");
+  openForms.forEach((value, id) => {
+    // Revision ids are server-generated ``rev_<hex>`` (safe inside an attribute
+    // selector); avoid CSS.escape because the jsdom smoke runtime lacks it.
+    const card = list.querySelector(`.rev-card[data-rev-id="${id}"]`);
+    if (!card) return;
+    const form = card.querySelector(".reject-form");
+    if (form) {
+      form.hidden = false;
+      const ta = form.querySelector("[data-reject-reason]");
+      if (ta) ta.value = value;
+    }
+  });
 }
 
 function renderLedger(ledger) {
@@ -437,8 +582,7 @@ async function pollState() {
     }
     lastCurrentUpdatedAt = cur.updated_at;
 
-    const sig = JSON.stringify((data.revisions || []).map((r) =>
-      [r.id, r.status, r.decided_at, (r.reason || "").length, (r.examples || []).length]));
+    const sig = revisionSignature(data.revisions || []);
     if (sig !== revSignature) {
       revSignature = sig;
       renderRevisions(data.revisions || []);
@@ -457,8 +601,7 @@ async function pollState() {
 async function fullRefresh(sourceLabel) {
   const data = await api("/api/state");
   lastCurrentUpdatedAt = data.current.updated_at;
-  revSignature = JSON.stringify((data.revisions || []).map((r) =>
-    [r.id, r.status, r.decided_at, (r.reason || "").length, (r.examples || []).length]));
+  revSignature = revisionSignature(data.revisions || []);
   $("sync-banner").classList.add("hidden");
   renderStateData(data, { initial: false, sourceLabel: sourceLabel || "基于服务器现用稿的最新校检" });
   return data;
@@ -483,6 +626,9 @@ async function checkEditor(save) {
       if (cfg) body.state_cfg = cfg;
       const data = await api("/api/current", { method: "PUT", body });
       $("max-count").value = data.current.max_count;
+      // This tab just saved the draft itself; do not raise the
+      // "updated in another tab" banner on the following poll.
+      lastCurrentUpdatedAt = data.current.updated_at;
       renderReport(data.report, "已保存为现用稿并完成校检");
       msg.className = "msg ok";
       msg.textContent = `现用稿已保存（${fmtTime(data.current.updated_at)}），发现 ${data.report.summary.groups} 个差异组。`;
@@ -522,7 +668,7 @@ async function submitRevision(ev) {
   btn.disabled = true;
   const msg = $("rev-msg");
   msg.className = "msg";
-  msg.textContent = "正在提交并做入账预检…";
+  msg.textContent = "正在做语法检查并保存修订…";
   try {
     const data = await api("/api/revisions", {
       method: "POST",
@@ -533,13 +679,15 @@ async function submitRevision(ev) {
         tab_id: TAB_ID,
       },
     });
+    const rev = data.revision;
     msg.className = "msg ok";
-    const g = data.revision.gate || {};
-    msg.textContent = g.accepted
-      ? `已提交 ${data.revision.id}：预检可入账（修复 ${g.fixed_groups.length} 组），可在下方点「入账」。`
-      : `已提交 ${data.revision.id}：预检提示可能被退回，请查看卡片中的原因与例。`;
+    msg.textContent =
+      `已送审并取得修订号 ${rev.id}（序号 R-${String(rev.seq || 0).padStart(4, "0")}）：` +
+      `语法检查通过、卡片已保存，后台预检正在按送审时的现用稿 / 映射 / 上限核对，结果会自动填回本卡；预检完成前也可以退回。`;
     $("rev-note").value = "";
-    toast("俄文修订已提交（标签页 " + TAB_ID.slice(-6) + "）", "ok");
+    $("rev-ru").value = "";
+    toast(`修订号 ${rev.id} 已分配，后台预检进行中`, "ok");
+    revSignature = ""; // force the next poll to render the new card immediately
     await pollState();
     // make sure the new card is visible
     const card = document.querySelector(`[data-rev-id="${data.revision.id}"]`);
@@ -547,6 +695,9 @@ async function submitRevision(ev) {
   } catch (err) {
     msg.className = "msg err";
     msg.textContent = "提交失败：" + err.message;
+    if (err.data && err.data.parse_errors) {
+      renderParseStatus({ parse: { ru: { ok: false, errors: err.data.parse_errors } } });
+    }
     toast(err.message, "err");
   } finally {
     btn.disabled = false;
@@ -743,8 +894,7 @@ async function init() {
   try {
     const data = await api("/api/state");
     lastCurrentUpdatedAt = data.current.updated_at;
-    revSignature = JSON.stringify((data.revisions || []).map((r) =>
-      [r.id, r.status, r.decided_at, (r.reason || "").length, (r.examples || []).length]));
+    revSignature = revisionSignature(data.revisions || []);
     renderStateData(data, { initial: true });
     // default trial count to the headline example when seed report exists
     const first = data.report && data.report.groups && data.report.groups[0];

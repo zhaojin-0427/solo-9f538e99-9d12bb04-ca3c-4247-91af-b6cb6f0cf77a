@@ -142,7 +142,7 @@
   <!-- ④ 修订箱 -->
   <section class="card" id="revision-card">
     <div class="card-head">
-      <h2><span class="step">④</span> 译员修订箱（不同标签页 / 会话均可提交，自动同步）</h2>
+      <h2><span class="step">④</span> 译员修订箱（送审即发修订号 · 后台预检 · 跨标签页同步）</h2>
       <span class="tab-badge" id="tab-badge"></span>
     </div>
 
@@ -152,13 +152,13 @@
         <input id="rev-note" type="text" maxlength="500" placeholder="修订说明（可选），如：补回回放 one 分支的回放链接">
       </div>
       <textarea id="rev-ru" spellcheck="false" autocomplete="off"
-        placeholder="在此粘贴修订后的完整俄文 ICU 文案（会以当前俄文现用稿为基准做入账校验）…"></textarea>
+        placeholder="在此粘贴修订后的完整俄文 ICU 文案…语法检查通过并保存后立即得到修订号，后台再按送审时的中俄现用稿 / 状态映射 / 人数上限做预检，结果自动填回卡片"></textarea>
       <div class="editor-actions">
         <button type="button" id="btn-fill-current-ru" class="btn ghost">填入当前俄文现用稿</button>
-        <button type="submit" class="btn primary">提交俄文修订</button>
+        <button type="submit" class="btn primary">提交俄文修订（送审）</button>
         <span id="rev-msg" class="msg" role="status"></span>
       </div>
-      <p class="hint">入账规则：每次入账前以最新现用稿为准；修订须至少完整修好一组原来有错的输入；原先合格输入命中的俄文正文与占位符须逐字保留，否则入账被拦截并自动退回、附问题输入例。手动「退回」也需填写原因。</p>
+      <p class="hint">流程：提交只做 ICU 语法检查，通过即保存并分配<b>修订号</b>（重启不变）；后台以<b>送审瞬间的中俄现用稿、状态键映射、人数上限快照</b>跑原有预检并自动回填，卡片徽标显示「预检中 / 预检通过 / 预检有差异 / 预检失败」。送审后现用稿或设置若被改动，卡片会注明结论依据的是<b>旧稿 / 旧设置</b>；<b>正式入账仍按入账当时的最新现用稿</b>由闸门核对。校对可在预检完成前直接退回，迟到的预检结果会被舍弃；预检出错只标失败，修订仍可入账或退回；服务重启后未完成的预检会自动恢复，修订号照用。</p>
     </form>
 
     <div id="rev-list" class="rev-list"></div>

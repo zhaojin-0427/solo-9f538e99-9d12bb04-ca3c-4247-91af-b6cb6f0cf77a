@@ -92,6 +92,7 @@ def initial_data() -> dict:
     return {
         "version": 1,
         "created_at": ts,
+        "rev_seq": 0,
         "current": {
             "zh": SEED_ZH,
             "ru": SEED_RU,

@@ -55,6 +55,22 @@ def check(name: str, condition: bool, detail: str = ""):
         FAILURES.append(f"{name}: {detail}")
 
 
+def wait_precheck(rid: str, timeout: float = 20.0, want: str | None = None):
+    """Poll the revision detail until the background precheck settles."""
+    import time
+    deadline = time.time() + timeout
+    last = None
+    while time.time() < deadline:
+        status, parsed = call("GET", f"/api/revisions/{rid}")
+        last = parsed.get("revision") or {}
+        pc = last.get("precheck") or {}
+        if pc.get("status") in ("done", "failed", "cancelled"):
+            if want is None or pc.get("status") == want:
+                return last
+        time.sleep(0.15)
+    raise AssertionError(f"precheck {rid} did not settle: {json.dumps(last, ensure_ascii=False)[:400]}")
+
+
 def main() -> int:
     print(f"== ICU proofreader e2e against {BASE} ==")
 
@@ -102,6 +118,15 @@ def main() -> int:
     status, rev = call("POST", "/api/revisions",
                        {"ru": bad_ru, "author": "译员-坏例子", "tab_id": "tab-e2e-bad"}, expect=200)
     bad_id = rev["revision"]["id"]
+    check("submit issues revision id immediately", isinstance(bad_id, str) and bad_id.startswith("rev_"))
+    check("card saved with running background precheck",
+          rev["revision"]["precheck"]["status"] == "running")
+    bad_settled = wait_precheck(bad_id)
+    check("background precheck flags good-branch mutation",
+          bad_settled["precheck"]["status"] == "done"
+          and bad_settled["precheck"]["result"]["accepted"] is False
+          and len(bad_settled["precheck"]["result"].get("violations", [])) >= 1,
+          json.dumps(bad_settled["precheck"].get("result", {}).get("reasons"), ensure_ascii=False)[:300])
     status, rejected = call("POST", f"/api/revisions/{bad_id}/accept", expect=422)
     gate = rejected.get("gate", {})
     check("good-branch edit blocked at accept",
@@ -119,6 +144,9 @@ def main() -> int:
     status, rev = call("POST", "/api/revisions",
                        {"ru": seed_ru, "author": "译员-原样", "tab_id": "tab-e2e-same"}, expect=200)
     same_id = rev["revision"]["id"]
+    same_settled = wait_precheck(same_id)
+    check("snapshot precheck says identical revision not acceptable",
+          same_settled["precheck"]["result"]["accepted"] is False)
     status, rejected = call("POST", f"/api/revisions/{same_id}/accept", expect=422)
     check("identical revision rejected (no fix)",
           "至少修好一组" in rejected.get("message", ""), rejected.get("message", "")[:200])
@@ -133,7 +161,15 @@ def main() -> int:
                        {"ru": minimal, "author": "译员-标签页A",
                         "note": "只补 replay one 分支链接", "tab_id": "tab-e2e-A"}, expect=200)
     min_id = rev["revision"]["id"]
-    check("submit preview says acceptable", rev["revision"]["gate"]["accepted"] is True)
+    min_settled = wait_precheck(min_id)
+    check("background snapshot precheck says minimal fix acceptable",
+          min_settled["precheck"]["status"] == "done"
+          and min_settled["precheck"]["result"]["accepted"] is True
+          and len(min_settled["precheck"]["result"]["fixed_groups"]) == 2,
+          json.dumps(min_settled["precheck"].get("result", {}).get("fixed_groups"), ensure_ascii=False)[:300])
+    check("precheck snapshot captured submission-time settings",
+          min_settled["precheck_snapshot"]["max_count"] == 100_000
+          and min_settled["precheck_snapshot"]["ru"] == seed_ru)
     status, accepted = call("POST", f"/api/revisions/{min_id}/accept", expect=200)
     check("minimal fix accepted", accepted.get("ok") is True)
     check("minimal fix repairs both replay one groups",
@@ -152,6 +188,15 @@ def main() -> int:
     status, rev = call("POST", "/api/revisions",
                        {"ru": full, "author": "译员-标签页B", "tab_id": "tab-e2e-B"}, expect=200)
     full_id = rev["revision"]["id"]
+    full_settled = wait_precheck(full_id)
+    # The minimal fix was already accepted and is now the active draft, so the
+    # full-fix snapshot baseline has only the remaining hostName group.
+    check("background precheck accepts full fix against the then-current draft",
+          full_settled["precheck"]["status"] == "done"
+          and full_settled["precheck"]["result"]["accepted"] is True
+          and len(full_settled["precheck"]["result"]["fixed_groups"]) == 1
+          and full_settled["precheck"]["result"]["fixed_groups"][0]["state"] == "live",
+          json.dumps([g["id"] for g in full_settled["precheck"]["result"]["fixed_groups"]]))
     status, accepted = call("POST", f"/api/revisions/{full_id}/accept", expect=200)
     check("full fix accepted and report all green",
           accepted["report"]["summary"]["groups"] == 0
@@ -162,25 +207,58 @@ def main() -> int:
     status, rev = call("POST", "/api/revisions",
                        {"ru": full, "author": "译员-待退", "tab_id": "tab-e2e-C"}, expect=200)
     rej_id = rev["revision"]["id"]
+    call("GET", f"/api/revisions/{rej_id}")  # let the fast precheck land
     status, _ = call("POST", f"/api/revisions/{rej_id}/reject", {"reason": "   "}, expect=400)
     status, rej = call("POST", f"/api/revisions/{rej_id}/reject",
                        {"reason": "译文语气需要调整，暂不入账"}, expect=200)
     check("manual reject records reason",
           rej["revision"]["status"] == "rejected" and "语气" in rej["revision"]["reason"])
 
-    # --- cross-tab visibility + ledger -------------------------------------
+    # --- cross-tab visibility + async precheck status in shared state -------
     status, state3 = call("GET", "/api/state", expect=200)
-    ids = {x["id"] for x in state3["revisions"]}
+    cards = {x["id"]: x for x in state3["revisions"]}
+    ids = set(cards)
     check("all tab submissions visible in shared state",
           {bad_id, same_id, min_id, full_id, rej_id} <= ids)
+    check("every card carries a precheck envelope",
+          all(isinstance(c.get("precheck"), dict) and c["precheck"].get("status")
+              in ("running", "done", "failed", "cancelled") for c in cards.values()))
+    check("completed cards expose snapshot precheck results",
+          cards[min_id]["precheck"]["status"] == "done"
+          and cards[min_id]["precheck"]["result"]["accepted"] is True
+          and cards[full_id]["precheck"]["status"] == "done")
     kinds = [e["kind"] for e in state3["ledger"]]
-    check("ledger records submit/accept/reject",
-          {"revision_submitted", "revision_accepted", "revision_rejected"} <= set(kinds))
+    check("ledger records submit/precheck/accept/reject",
+          {"revision_submitted", "revision_precheck_done", "revision_accepted",
+           "revision_rejected"} <= set(kinds))
+
+    # --- stale snapshot marking after settings change ----------------------
+    status, rev = call("POST", "/api/revisions",
+                       {"ru": seed_ru, "author": "译员-换稿", "tab_id": "tab-e2e-stale"}, expect=200)
+    stale_id = rev["revision"]["id"]
+    wait_precheck(stale_id)
+    status, cur0 = call("GET", "/api/state", expect=200)
+    status, _ = call("PUT", "/api/current", {
+        "zh": cur0["current"]["zh"], "ru": seed_ru, "max_count": 77_777,
+        "actor": "e2e-换稿",
+    }, expect=200)
+    status, st = call("GET", "/api/state", expect=200)
+    stale_card = next(x for x in st["revisions"] if x["id"] == stale_id)
+    check("old card flagged stale after cap change",
+          stale_card["precheck_stale"]["stale"]
+          and "max_count" in stale_card["precheck_stale"]["reasons"]
+          and "人数上限" in stale_card["precheck_stale"]["labels"],
+          json.dumps(stale_card["precheck_stale"], ensure_ascii=False))
+    status, rev_new = call("POST", "/api/revisions",
+                           {"ru": seed_ru, "author": "译员-换稿后", "tab_id": "tab-e2e-stale2"}, expect=200)
+    check("new submission snapshots the changed cap",
+          rev_new["revision"]["precheck_snapshot"]["max_count"] == 77_777)
 
     # Restore the pristine seeded scenario for the next demo user.
     call("POST", "/api/reset", expect=200)
     status, final_state = call("GET", "/api/state", expect=200)
     check("reset restores seed groups", final_state["report"]["summary"]["groups"] == 3)
+    check("reset clears revision inbox", final_state["revisions"] == [])
 
     print(f"\n== {CHECKS} checks, {len(FAILURES)} failure(s) ==")
     if FAILURES:

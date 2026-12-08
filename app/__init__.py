@@ -5,6 +5,7 @@ import os
 
 from flask import Flask
 
+from .precheck import PrecheckManager
 from .store import Store
 
 
@@ -22,6 +23,13 @@ def create_app(data_dir: str | None = None) -> Flask:
     app.config["STORE"] = Store(os.path.join(data_dir, "store.json"))
     app.json.ensure_ascii = False
 
+    # Background revision pre-checks: one daemon worker per process (the
+    # deployment pins gunicorn to 1 worker).  It recovers interrupted jobs
+    # from persisted ``running`` markers on startup.
+    precheck = PrecheckManager(app.config["STORE"])
+    app.config["PRECHECK"] = precheck
+    precheck.start()
+
     from .routes import bp
     app.register_blueprint(bp)
 
@@ -35,7 +43,8 @@ def create_app(data_dir: str | None = None) -> Flask:
                 "PUT /api/current",
                 "POST /api/analyze",
                 "POST /api/render",
-                "POST /api/revisions",
+                "POST /api/revisions (syntax check + immediate 修订号; background precheck)",
+                "GET /api/revisions/<id>",
                 "POST /api/revisions/<id>/accept",
                 "POST /api/revisions/<id>/reject",
                 "POST /api/reset",

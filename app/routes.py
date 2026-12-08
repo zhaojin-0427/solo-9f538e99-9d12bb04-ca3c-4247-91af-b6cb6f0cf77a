@@ -11,6 +11,7 @@ from .analysis import (
 )
 from .gate import gate_check
 from .icu import ICUError, safe_parse
+from .precheck import build_snapshot, snapshot_staleness
 from .seed import now_iso
 
 bp = Blueprint("main", __name__)
@@ -20,9 +21,20 @@ def _store():
     return current_app.config["STORE"]
 
 
+def _precheck_manager():
+    return current_app.config.get("PRECHECK")
+
+
 def _json_body() -> dict:
     data = request.get_json(silent=True)
     return data if isinstance(data, dict) else {}
+
+
+def _revision_view(rev: dict, current: dict) -> dict:
+    """Attach live snapshot-staleness info to a revision payload."""
+    rev = dict(rev)
+    rev["precheck_stale"] = snapshot_staleness(rev, current)
+    return rev
 
 
 def _parse_max(raw, default: int = 100_000) -> int:
@@ -64,6 +76,7 @@ def get_state():
         report = analyze_texts(cur["zh"], cur["ru"], cur["max_count"], cur.get("state"))
     except CountRangeError as exc:
         report = {"error": str(exc)}
+    snap["revisions"] = [_revision_view(rev, cur) for rev in snap.get("revisions") or []]
     return jsonify({"ok": True, **snap, "report": report})
 
 
@@ -140,6 +153,13 @@ def post_render():
 # ------------------------------------------------------------------ revisions
 @bp.post("/api/revisions")
 def post_revision():
+    """Submit a Russian revision for review.
+
+    Only the synchronous ICU syntax check runs here; once the card is saved
+    the stable revision id (修订号) is returned immediately.  The original
+    pre-check runs in a background worker against the submission-time
+    snapshot of the active drafts / mapping / max count and fills the card.
+    """
     body = _json_body()
     ru = body.get("ru")
     if not isinstance(ru, str) or not ru.strip():
@@ -151,30 +171,28 @@ def post_revision():
 
     store = _store()
     current = store.get_current()
-    try:
-        max_count = _parse_max(body.get("max_count"), default=current["max_count"])
-    except CountRangeError as exc:
-        return jsonify({"ok": False, "error": str(exc)}), 400
-
-    preview = gate_check(
-        current["zh"], current["ru"], ru, max_count, current.get("state")
-    )
+    snapshot = build_snapshot(current)
     rev = store.add_revision(
         ru=ru,
         author=str(body.get("author") or "匿名译员").strip()[:60],
         note=str(body.get("note") or "").strip()[:500],
         tab_id=str(body.get("tab_id") or "").strip()[:32],
-        preview=preview,
+        snapshot=snapshot,
     )
-    return jsonify({"ok": True, "revision": rev})
+    manager = _precheck_manager()
+    if manager is not None:
+        manager.submit(rev["id"])
+    return jsonify({"ok": True, "revision": _revision_view(rev, current)})
 
 
 @bp.get("/api/revisions/<revision_id>")
 def get_revision(revision_id: str):
-    rev = _store().get_revision(revision_id)
+    store = _store()
+    rev = store.get_revision(revision_id)
     if rev is None:
         return jsonify({"ok": False, "error": "修订不存在"}), 404
-    return jsonify({"ok": True, "revision": rev})
+    current = store.get_current()
+    return jsonify({"ok": True, "revision": _revision_view(rev, current)})
 
 
 @bp.post("/api/revisions/<revision_id>/accept")

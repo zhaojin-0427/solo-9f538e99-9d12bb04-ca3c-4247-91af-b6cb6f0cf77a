@@ -11,6 +11,11 @@ services:
     environment:
       - DATA_DIR=/app/data
       - TZ=Asia/Shanghai
+      # Async precheck drill / test knobs; defaults are normal fast behaviour.
+      # Slow-precheck self-test: ICU_PRECHECK_DELAY_MS=4000 docker compose up --build
+      # Fault injection:       ICU_PRECHECK_FAIL=1 docker compose up --build
+      - ICU_PRECHECK_DELAY_MS=${ICU_PRECHECK_DELAY_MS:-0}
+      - ICU_PRECHECK_FAIL=${ICU_PRECHECK_FAIL:-0}
     restart: unless-stopped
     healthcheck:
       test:

@@ -118,7 +118,7 @@ async function main() {
   );
   check("driver built minimal fix", minimal !== seedRu);
 
-  // --- submit revision through the actual form
+  // --- submit revision through the actual form ---------------------------
   document.getElementById("rev-author").value = "DOM译员-A";
   document.getElementById("rev-note").value = "DOM 冒烟：补 one 链接";
   document.getElementById("rev-ru").value = minimal;
@@ -129,14 +129,32 @@ async function main() {
     return cards.find((c) => c.querySelector(".rev-id")?.textContent &&
       c.querySelector(".rev-who")?.textContent.includes("DOM译员-A"));
   }, 15000, "submitted revision card");
+  const revId = revCard.dataset.revId;
   check("revision card appears with pending badge",
     revCard.classList.contains("status-pending"));
-  check("submit preview gate shown as acceptable",
-    !!revCard.querySelector(".gate-box.ok"));
+  check("card shows the issued revision number label and id",
+    !!revCard.querySelector(".rev-no-label") && /^rev_/.test(
+      revCard.querySelector(".rev-id")?.textContent || ""),
+    revCard.querySelector(".rev-id")?.textContent);
+  check("card shows a precheck status badge (running/done)",
+    !!revCard.querySelector(".pc-badge"),
+    revCard.querySelector(".precheck-box")?.textContent?.slice(0, 120));
+
+  // The background precheck fills the card; the list re-renders, so query the
+  // live card by id while waiting for the acceptable conclusion box.
+  await waitFor(() => {
+    const card = document.querySelector(`#rev-list .rev-card[data-rev-id="${revId}"]`);
+    return card && card.querySelector(".gate-box.ok");
+  }, 25000, "async precheck acceptable box");
+  const precheckCard = document.querySelector(`#rev-list .rev-card[data-rev-id="${revId}"]`);
+  check("async precheck result rendered as acceptable",
+    !!precheckCard.querySelector(".gate-box.ok")
+    && /预检结论：可入账/.test(precheckCard.textContent));
+  check("precheck done badge shown",
+    !!precheckCard.querySelector(".pc-badge.pc-ok"));
 
   // --- accept via the card button (the list may re-render, so query live)
-  const revId = revCard.dataset.revId;
-  revCard.querySelector('[data-action="accept"]').click();
+  precheckCard.querySelector('[data-action="accept"]').click();
   await waitFor(() => document.querySelector(`#rev-list .rev-card[data-rev-id="${revId}"]`)
     ?.classList.contains("status-accepted"), 20000, "revision accepted");
   const acceptedCard = document.querySelector(`#rev-list .rev-card[data-rev-id="${revId}"]`);
